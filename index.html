@@ -68,6 +68,18 @@
   .cam-flash.on { opacity: 1; transition: none; }
   .cam-msg { display: none; background: #fff4e0; color: #8a5300; padding: 14px; border-radius: 10px; font-size: 18px; margin: 14px 0 0; line-height: 1.6; }
 
+  .consent { background: #fff; border-radius: 16px; padding: 20px 22px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-top: 16px; }
+  .consent .q { font-size: 19px; font-weight: bold; margin: 0 0 6px; }
+  .consent .why { font-size: 14px; color: #5d6b7a; margin: 0 0 14px; line-height: 1.6; }
+  .yn { display: flex; gap: 14px; }
+  .yn button { flex: 1; padding: 16px; font-size: 21px; font-weight: bold; border-radius: 12px; border: 3px solid #1f4e8c; background: #fff; color: #1f4e8c; cursor: pointer; }
+  .yn button.sel { background: #1f4e8c; color: #fff; }
+  #face-box { margin-top: 16px; text-align: center; }
+  .facecam { position: relative; width: 100%; max-width: 360px; margin: 0 auto 12px; aspect-ratio: 3 / 4; border-radius: 12px; overflow: hidden; background: #222; }
+  .facecam video, .facecam img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .facecam video { transform: scaleX(-1); }
+  .facecam .cnt { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 96px; color: #fff; font-weight: bold; text-shadow: 0 2px 12px #000; }
+  #b-face { width: 100%; max-width: 360px; padding: 16px; font-size: 20px; font-weight: bold; border-radius: 12px; border: 3px solid #1f4e8c; background: #fff; color: #1f4e8c; cursor: pointer; }
   @media (max-width: 600px) { .row2 { display: block; } header h1 { font-size: 20px; } .welcome h2 { font-size: 27px; } .cam-count { font-size: 100px; } }
 </style>
 </head>
@@ -81,10 +93,10 @@
     <div class="welcome">
       <h2>ようこそお越しくださいました</h2>
       <p>受付をお願いいたします</p>
-      <button class="big" id="b-card">名刺を撮影する<small>画面の上のカメラに名刺を向けると、3秒後に自動で撮影します</small></button>
+      <button class="big" id="b-card">名刺を撮影する<small>画面の上のカメラに名刺を向けると、8秒後に自動で撮影します</small></button>
       <button class="big sub" id="b-hand">手で入力する</button>
       <input type="file" id="f-card" accept="image/*" capture="user" style="display:none">
-      <div class="notice">ご記入いただいた内容は、青山周平事務所での来訪の記録と、今後のご連絡のために使い、適切に管理いたします。</div>
+      <div class="notice">ご記入いただいた内容は、青山周平事務所での来訪の記録と、今後のご連絡のために使い、適切に管理いたします。名刺の撮影では、白い枠の中（名刺の部分）だけを残します。お顔のお写真は、ご了承いただいた場合のみ撮影します。</div>
     </div>
   </section>
 
@@ -131,6 +143,15 @@
       </div>
       <label>備考<i>任意（ご用件など）</i></label><textarea id="note"></textarea>
     </div>
+    <div class="consent">
+      <p class="q">次回からお顔とお名前ですぐご案内できるよう、お写真を1枚撮らせていただいてもよろしいですか？</p>
+      <p class="why">お写真は、次回以降のご来所時にすみやかにご案内するためだけに使い、事務所の外には出しません。お申し出があればいつでも削除いたします。撮影しなくても受付はできます。</p>
+      <div class="yn"><button type="button" id="c-yes">はい</button><button type="button" id="c-no">いいえ</button></div>
+      <div id="face-box" style="display:none">
+        <div class="facecam"><video id="face-vid" playsinline muted autoplay></video><img id="face-img" alt="お顔の写真" style="display:none"><div class="cnt" id="face-cnt"></div></div>
+        <button type="button" id="b-face">3秒後に撮影する</button>
+      </div>
+    </div>
     <div class="btns">
       <button class="back" id="b-cancel">やめる</button>
       <button class="ok" id="b-send">この内容で受付する</button>
@@ -162,8 +183,11 @@
   var IDLE_MS = 3 * 60 * 1000;   // 入力の途中で放置されたら消す
   var DONE_MS = 10 * 1000;       // 完了画面から自動で戻る
   var CAM_IDLE_MS = 60 * 1000;   // カメラの画面で放置されたら戻る
-  var COUNT_SEC = 3;             // 何秒後に撮るか
+  var COUNT_SEC = 8;             // 何秒後に撮るか
   var photo = null;              // { base64, mime }
+  var consent = null;            // お顔の写真の同意 true / false / null（未回答）
+  var face = null;               // { base64, mime }（同意したときだけ）
+  var faceStream = null, faceTimer = null;
   var timer = null;
   var busy = false;
   var stream = null;
@@ -186,6 +210,7 @@
     stopCamera();
     FIELDS.forEach(function (k) { $(k).value = ''; });
     photo = null;
+    setConsent(null);
     $('photo').style.display = 'none';
     $('photo-img').src = '';
     $('msg').style.display = 'none';
@@ -264,10 +289,15 @@
     var f = $('cam-flash');
     f.classList.add('on');
     setTimeout(function () { f.classList.remove('on'); }, 60);
-    var max = 1600, s = Math.min(1, max / Math.max(w, h));
+    // 白い枠（名刺の部分）だけを切り出す。枠の外（お顔など）は残さない
+    var box = v.getBoundingClientRect();
+    var sc = Math.max(box.width / w, box.height / h);           // object-fit: cover の拡大率
+    var fw = box.width * 0.7 / sc, fh = fw * 55 / 91;            // 枠の大きさ（映像の画素で）
+    var fx = (w - fw) / 2, fy = (h - fh) / 2;                    // 枠は左右・上下とも真ん中
+    var s = Math.min(1, 1600 / fw);
     var c = document.createElement('canvas');
-    c.width = Math.round(w * s); c.height = Math.round(h * s);
-    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);   // 写真は左右反転しない（文字が正しい向き）
+    c.width = Math.round(fw * s); c.height = Math.round(fh * s);
+    c.getContext('2d').drawImage(v, fx, fy, fw, fh, 0, 0, c.width, c.height);   // 写真は左右反転しない（文字が正しい向き）
     var url = c.toDataURL('image/jpeg', 0.88);
     stopCamera();
     readPhoto({ base64: url.split(',')[1], mime: 'image/jpeg' });
@@ -310,7 +340,11 @@
     show('wait');
     call('readCard', { base64: data.base64, mime: data.mime }, function (r) {
       FIELDS.forEach(function (k) { if (r && r[k]) $(k).value = r[k]; });
-      goForm('');
+      // 名刺の外側はさらに切り落として残す
+      cropToCard(data, r && r.box, function (cropped) {
+        if (cropped) { photo = cropped; $('photo-img').src = 'data:' + cropped.mime + ';base64,' + cropped.base64; }
+        goForm('');
+      });
     }, function (e) { goForm(e.message || String(e)); });
   }
 
@@ -320,6 +354,62 @@
     note(warn);
     show('form');
   }
+
+  function cropToCard(data, box, cb) {
+    if (!box || !(box.xmax > box.xmin) || !(box.ymax > box.ymin)) { cb(null); return; }
+    var img = new Image();
+    img.onerror = function () { cb(null); };
+    img.onload = function () {
+      var W = img.naturalWidth, H = img.naturalHeight, pad = 10;
+      var x0 = Math.max(0, (box.xmin - pad) / 1000 * W), y0 = Math.max(0, (box.ymin - pad) / 1000 * H);
+      var x1 = Math.min(W, (box.xmax + pad) / 1000 * W), y1 = Math.min(H, (box.ymax + pad) / 1000 * H);
+      var c = document.createElement('canvas'); c.width = Math.round(x1 - x0); c.height = Math.round(y1 - y0);
+      if (c.width < 50 || c.height < 30) { cb(null); return; }
+      c.getContext('2d').drawImage(img, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
+      cb({ base64: c.toDataURL('image/jpeg', 0.85).split(',')[1], mime: 'image/jpeg' });
+    };
+    img.src = 'data:' + data.mime + ';base64,' + data.base64;
+  }
+
+  // ===== お顔の写真（「はい」を選んだときだけカメラを開く） =====
+  function stopFace() {
+    clearInterval(faceTimer);
+    if (faceStream) { faceStream.getTracks().forEach(function (t) { t.stop(); }); faceStream = null; }
+    $('face-vid').srcObject = null;
+  }
+  function setConsent(v) {
+    consent = v; face = null; stopFace();
+    $('c-yes').classList.toggle('sel', v === true);
+    $('c-no').classList.toggle('sel', v === false);
+    $('face-box').style.display = v === true ? 'block' : 'none';
+    $('face-img').style.display = 'none'; $('face-vid').style.display = 'block'; $('face-cnt').textContent = '';
+    $('b-face').textContent = '3秒後に撮影する'; $('b-face').disabled = false;
+    if (v !== true) return;
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false }).then(function (s) {
+      if (consent !== true) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+      faceStream = s; $('face-vid').srcObject = s;
+      var p = $('face-vid').play(); if (p && p.catch) p.catch(function () {});
+    }).catch(function () { note('カメラを開けませんでした。撮影しない場合は「いいえ」をお選びください。'); });
+  }
+  $('c-yes').onclick = function () { setConsent(true); };
+  $('c-no').onclick = function () { setConsent(false); };
+  $('b-face').onclick = function () {
+    if (consent !== true) return;
+    if (face) { setConsent(true); return; }   // 撮り直し
+    var btn = this, n = 3; btn.disabled = true; $('face-cnt').textContent = n;
+    faceTimer = setInterval(function () {
+      n--; $('face-cnt').textContent = n || '';
+      if (n > 0) return;
+      clearInterval(faceTimer);
+      var v = $('face-vid'); if (!v.videoWidth) { btn.disabled = false; return; }
+      var w = Math.min(900, v.videoWidth), h = Math.round(w * v.videoHeight / v.videoWidth), c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      var x = c.getContext('2d'); x.translate(w, 0); x.scale(-1, 1); x.drawImage(v, 0, 0, w, h);
+      face = { base64: c.toDataURL('image/jpeg', 0.85).split(',')[1], mime: 'image/jpeg' };
+      $('face-img').src = 'data:image/jpeg;base64,' + face.base64; $('face-img').style.display = 'block'; $('face-vid').style.display = 'none';
+      btn.textContent = '撮り直す'; btn.disabled = false; stopFace();
+    }, 1000);
+  };
 
   // 写真を縮めて JPEG にする（長い辺 1600px）
   function shrink(file, cb) {
@@ -347,11 +437,14 @@
     var form = {};
     FIELDS.forEach(function (k) { form[k] = $(k).value.trim(); });
     if (!form.name) { note('お名前を入れてください。'); $('name').focus(); return; }
+    if (consent === null) { note('お写真について「はい」か「いいえ」をお選びください。'); return; }
+    if (consent === true && !face) { note('「3秒後に撮影する」を押して撮影してください。撮影しない場合は「いいえ」をお選びください。'); return; }
+    stopFace();
     busy = true;
     this.disabled = true;
     $('wait-title').textContent = '受付しています';
     show('wait');
-    call('register', { form: form, photo: photo }, function (r) {
+    call('register', { form: form, photo: photo, face: { consent: consent === true, photo: consent === true ? face : null } }, function (r) {
       busy = false;
       var titles = { first: 'ご来所ありがとうございます', recent: 'いつもありがとうございます', long: 'お久しぶりです' };
       $('done-title').textContent = titles[r && r.visit] || titles.first;
